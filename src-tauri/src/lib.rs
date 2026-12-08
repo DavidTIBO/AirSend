@@ -3,6 +3,7 @@ mod power;
 mod preferences;
 mod session;
 mod standby;
+mod timer;
 use cap_core::discovery::DiscoveryEvent;
 use cap_core::streaming::{LocalBufferPolicy, PreparedLiveStream};
 use diagnostics::{DiagnosticState, SessionRecord};
@@ -214,6 +215,8 @@ struct ActiveStream {
     target_order: Vec<String>,
     /// Set by the pump once the PC audio has been silent for the standby timeout.
     silence: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 1 ms Windows timer for as long as the session lives.
+    _timer: timer::HighResolutionTimer,
 }
 
 impl ActiveStream {
@@ -578,6 +581,7 @@ async fn prepare_stream(
     use audio_capture::{CaptureFormat, CapturePolicy};
     use std::sync::{atomic::AtomicBool, Arc};
     cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
+    let high_resolution_timer = timer::HighResolutionTimer::acquire();
     let (first_ip, first_port, first_name, first_volume) =
         targets.first().ok_or("no receivers")?;
     let policy = if get_experimental_local_buffer(app.clone())? {
@@ -681,6 +685,7 @@ async fn prepare_stream(
         generation,
         group_mode: false,
         silence,
+        _timer: high_resolution_timer,
         target_order: targets
             .iter()
             .map(|(ip, port, _, _)| output_key(ip, *port))
@@ -732,6 +737,7 @@ async fn prepare_synchronized_stream(
     if targets.len() != 2 {
         return Err("group_requires_two_receivers".into());
     }
+    let high_resolution_timer = timer::HighResolutionTimer::acquire();
     let policy = if get_experimental_local_buffer(app.clone())? {
         LocalBufferPolicy::LowLatency
     } else {
@@ -832,6 +838,7 @@ async fn prepare_synchronized_stream(
         generation,
         group_mode: true,
         silence,
+        _timer: high_resolution_timer,
         target_order: targets
             .iter()
             .map(|(ip, port, _, _)| output_key(ip, *port))
@@ -2260,6 +2267,89 @@ fn resolve_log_dir() -> Option<std::path::PathBuf> {
 /// de logs es resoluble y escribible. Devuelve el `WorkerGuard` que mantiene
 /// vivo el writer non-blocking (se debe retener todo el lifetime del programa;
 /// si se dropea, los logs pendientes se pierden).
+/// Daily log files kept: today and yesterday, at most one more day.
+const LOG_FILES_KEPT: usize = 3;
+
+/// Daily files (app.log.YYYY-MM-DD). Old ones are deleted at startup and at
+/// each rollover: the pruning counts today's file when it already exists and
+/// keeps max - 1, so 3 always leaves today and yesterday, even after a restart.
+fn daily_log_appender(dir: &std::path::Path) -> tracing_appender::rolling::RollingFileAppender {
+    match tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("app.log")
+        .max_log_files(LOG_FILES_KEPT)
+        .build(dir)
+    {
+        Ok(appender) => appender,
+        Err(e) => {
+            eprintln!("→ log rotation unavailable ({e}); keeping every daily log");
+            tracing_appender::rolling::daily(dir, "app.log")
+        }
+    }
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "airsend-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Creates the files in order, so their creation times are in that order.
+    fn create(dir: &std::path::Path, names: &[&str]) {
+        for name in names {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_new_day_keeps_the_two_previous_days_and_deletes_older_ones() {
+        let dir = scratch_dir("new-day");
+        create(&dir, &["app.log.2000-01-01", "app.log.2000-01-02", "app.log.2000-01-03", "other.txt"]);
+        drop(daily_log_appender(&dir));
+        let remaining = names(&dir);
+        assert!(!remaining.contains(&"app.log.2000-01-01".to_string()), "{remaining:?}");
+        assert!(remaining.contains(&"app.log.2000-01-02".to_string()), "{remaining:?}");
+        assert!(remaining.contains(&"app.log.2000-01-03".to_string()), "{remaining:?}");
+        assert!(remaining.contains(&"other.txt".to_string()), "{remaining:?}");
+        // Plus today's file.
+        assert_eq!(remaining.iter().filter(|n| n.starts_with("app.log.")).count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_on_the_same_day_keeps_yesterday() {
+        let dir = scratch_dir("restart");
+        drop(daily_log_appender(&dir)); // creates today's file
+        let today = names(&dir).pop().unwrap();
+        std::fs::remove_file(dir.join(&today)).unwrap();
+        create(&dir, &["app.log.2000-01-02", &today]);
+        drop(daily_log_appender(&dir));
+        assert_eq!(names(&dir), vec!["app.log.2000-01-02".to_string(), today]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
@@ -2274,8 +2364,7 @@ fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let (file_layer, guard) = match resolve_log_dir() {
         Some(dir) => match std::fs::create_dir_all(&dir) {
             Ok(()) => {
-                let appender = tracing_appender::rolling::daily(&dir, "app.log");
-                let (writer, guard) = tracing_appender::non_blocking(appender);
+                let (writer, guard) = tracing_appender::non_blocking(daily_log_appender(&dir));
                 let layer = tracing_subscriber::fmt::layer()
                     .with_writer(writer)
                     .with_ansi(false)
